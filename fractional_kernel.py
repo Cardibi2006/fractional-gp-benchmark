@@ -1,7 +1,6 @@
 import numpy as np
 from sklearn.gaussian_process.kernels import Kernel
 
-
 class FractionalGNKernel(Kernel):
     """
     Stationary kernel based on the autocovariance of fractional Gaussian noise.

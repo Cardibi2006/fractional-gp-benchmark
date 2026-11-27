@@ -1,3 +1,5 @@
+from residual_diagnostics
+import (estimate_hurst_dfa)
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
@@ -77,3 +79,12 @@ ax.set_title("Matern GP")
 plt.tight_layout()
 plt.savefig("figures/comparison.png", dpi=150)
 print("Figure saved to figures/comparison.png")
+#  Residual diagnostics
+residuals_frac = y_test - y_pred_frac
+residuals_matern = y_test - y_pred_matern
+
+H_frac = estimate_hurst_dfa(residuals_frac)
+H_matern = estimate_hurst_dfa(residuals_matern)
+
+print(f"Hurst of residuals (Fractional): {H_frac:.3f}")
+print(f"Hurst of residuals (Matern):     {H_matern:.3f}")

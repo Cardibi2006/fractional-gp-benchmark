@@ -1,0 +1,271 @@
+from __future__ import annotations
+from dataclasses import dataclass, field
+from abc import ABC, abstractmethod
+from enum import IntEnum
+from typing import List, Optional, Dict
+import heapq
+import itertools
+import time
+
+
+class Priority(IntEnum):
+    LOW = 0
+    NORMAL = 1
+    HIGH = 2
+    CRITICAL = 3
+
+
+# ------------------------- Базовое задание -------------------------
+@dataclass
+class Task(ABC):
+    id: int
+    text: str
+    executor: str
+    priority: Priority
+    duration: int  # сек
+
+    @abstractmethod
+    def next_time(self) -> int:
+        """Планируемое время следующего исполнения (сек от начала)."""
+
+    @abstractmethod
+    def on_executed(self) -> Optional["Task"]:
+        """Вернуть задание, если его нужно поставить в план снова, иначе None."""
+
+    @abstractmethod
+    def clone(self) -> "Task":
+        ...
+
+    def __lt__(self, other: "Task") -> bool:
+        return (self.next_time(), -int(self.priority), self.id) < \
+               (other.next_time(), -int(other.priority), other.id)
+
+
+# ------------------------- Задание с крайним сроком -------------------------
+@dataclass
+class DeadlineTask(Task):
+    deadline: int = 0
+
+    def next_time(self) -> int:
+        return self.deadline
+
+    def extend_deadline(self, extra_seconds: int) -> None:
+        self.deadline += extra_seconds
+
+    def change_priority(self, p: Priority) -> None:
+        self.priority = p
+
+    def on_executed(self) -> Optional[Task]:
+        return None
+
+    def clone(self) -> "DeadlineTask":
+        return DeadlineTask(self.id, self.text, self.executor,
+                            self.priority, self.duration, self.deadline)
+
+    def __str__(self) -> str:
+        return (f"[Deadline #{self.id}] '{self.text}' exec={self.executor} "
+                f"prio={self.priority.name} deadline={self.deadline} dur={self.duration}")
+
+
+# ------------------------- Периодическое задание -------------------------
+@dataclass
+class PeriodicTask(Task):
+    next_exec: int = 0
+    period: int = 1
+
+    def next_time(self) -> int:
+        return self.next_exec
+
+    def skip_next(self) -> None:
+        self.next_exec += self.period
+
+    def change_priority(self, p: Priority) -> None:
+        self.priority = p
+
+    def on_executed(self) -> Optional[Task]:
+        # планируем следующее исполнение
+        nxt = PeriodicTask(self.id, self.text, self.executor,
+                           self.priority, self.duration,
+                           self.next_exec + self.period, self.period)
+        return nxt
+
+    def clone(self) -> "PeriodicTask":
+        return PeriodicTask(self.id, self.text, self.executor,
+                            self.priority, self.duration,
+                            self.next_exec, self.period)
+
+    def __str__(self) -> str:
+        return (f"[Periodic #{self.id}] '{self.text}' exec={self.executor} "
+                f"prio={self.priority.name} next={self.next_exec} "
+                f"period={self.period} dur={self.duration}")
+
+
+# ------------------------- Просроченное задание -------------------------
+@dataclass
+class OverdueTask(Task):
+    def next_time(self) -> int:
+        return -1  # должно быть выполнено немедленно
+
+    def change_priority(self, p: Priority) -> None:
+        self.priority = p
+
+    def on_executed(self) -> Optional[Task]:
+        return None
+
+    def clone(self) -> "OverdueTask":
+        return OverdueTask(self.id, self.text, self.executor,
+                           self.priority, self.duration)
+
+    def __str__(self) -> str:
+        return (f"[Overdue #{self.id}] '{self.text}' exec={self.executor} "
+                f"prio={self.priority.name} dur={self.duration}")
+
+
+# ------------------------- План (приоритетная очередь) -------------------------
+class Plan:
+    """Приоритетная очередь задач, упорядоченная по времени следующего исполнения.
+
+    Так как задача может менять приоритет/время, при изменении её переставляем
+    (просто пересобираем кучу из актуальных копий).
+    """
+
+    def __init__(self):
+        self._heap: List[Task] = []
+        self._counter = itertools.count()
+
+    def add(self, task: Task) -> None:
+        heapq.heappush(self._heap, (task.next_time(), -int(task.priority),
+                                    next(self._counter), task))
+
+    def is_empty(self) -> bool:
+        return not self._heap
+
+    def peek(self) -> Optional[Task]:
+        return self._heap[0][3] if self._heap else None
+
+    def pop(self) -> Optional[Task]:
+        return heapq.heappop(self._heap)[3] if self._heap else None
+
+    def all_tasks(self) -> List[Task]:
+        return sorted((e[3] for e in self._heap),
+                      key=lambda t: (t.next_time(), -int(t.priority), t.id))
+
+    def tasks_of(self, executor: str) -> List[Task]:
+        return [t for t in self.all_tasks() if t.executor == executor]
+
+    def rebuild(self) -> None:
+        tasks = [e[3] for e in self._heap]
+        self._heap.clear()
+        for t in tasks:
+            self.add(t)
+
+
+# ------------------------- Планировщик -------------------------
+class Scheduler:
+    def __init__(self):
+        self.plan = Plan()
+        self._now = 0
+        self._busy_until: Dict[str, int] = {}  # занятость исполнителя
+        self._stats_overdue = 0
+        self._stats_late_total = 0
+
+    # ---- Жадное построение плана ----
+    def build_plan(self, tasks: List[Task]) -> None:
+        """Жадный алгоритм: сортируем по (next_time, -priority), ставим в очередь.
+
+        Более «умная» эвристика: просроченные и близкие к сроку — вперёд,
+        периодические — с учётом периода.
+        """
+        self.plan = Plan()
+        # Уже отсортированные по next_time + приоритету
+        for t in sorted(tasks, key=lambda x: (x.next_time(), -int(x.priority), x.id)):
+            self.plan.add(t.clone())
+
+    # ---- Исполнение ----
+    def _executor_free_at(self, executor: str) -> int:
+        return self._busy_until.get(executor, self._now)
+
+    def run_next(self) -> Optional[Task]:
+        task = self.plan.pop()
+        if task is None:
+            return None
+
+        # Просроченные исполняем немедленно (вне зависимости от занятости),
+        # если только исполнитель не занят более приоритетным заданием.
+        start = max(self._now, self._executor_free_at(task.executor))
+        if isinstance(task, OverdueTask):
+            start = self._now
+            if self._executor_free_at(task.executor) > self._now:
+                # исполнитель занят — откладываем (возвращаем в план)
+                self.plan.add(task)
+                # принудительно продвигаем время до освобождения
+                self._now = self._executor_free_at(task.executor)
+                return None
+
+        end = start + task.duration
+        self._busy_until[task.executor] = end
+
+        # Учёт задержек/просрочек
+        planned = task.next_time()
+        if isinstance(task, OverdueTask):
+            self._stats_overdue += 1
+        elif end > planned:
+            self._stats_late_total += (end - planned)
+
+        print(f"t={start:>4}  ->  {task}  (finish at {end})")
+
+        # Планируем следующее исполнение
+        nxt = task.on_executed()
+        if nxt is not None:
+            self.plan.add(nxt)
+
+        self._now = max(self._now, end)
+        return task
+
+    def run_all(self, max_steps: int = 1000) -> None:
+        steps = 0
+        while not self.plan.is_empty() and steps < max_steps:
+            if self.run_next() is None:
+                # пауза — исполнитель занят
+                pass
+            steps += 1
+        print(f"\nИтого: просроченных={self._stats_overdue}, "
+              f"суммарная задержка={self._stats_late_total} сек")
+
+    # ---- Публичные запросы ----
+    def next_task(self) -> Optional[Task]:
+        return self.plan.peek()
+
+    def all_tasks(self) -> List[Task]:
+        return self.plan.all_tasks()
+
+    def tasks_of(self, executor: str) -> List[Task]:
+        return self.plan.tasks_of(executor)
+
+
+# ------------------------- Демо -------------------------
+if __name__ == "__main__":
+    s = Scheduler()
+    tasks: List[Task] = [
+        DeadlineTask(1, "Сформировать отчёт", "Иванов", Priority.HIGH, 4, deadline=5),
+        DeadlineTask(2, "Проверить счета",   "Петров", Priority.NORMAL, 3, deadline=8),
+        PeriodicTask(3, "Снять метрики",     "Иванов", Priority.LOW, 2, next_exec=3, period=6),
+        OverdueTask (4, "Починить очередь",  "Сидоров", Priority.CRITICAL, 3),
+        PeriodicTask(5, "Резервное копирование", "Петров", Priority.NORMAL, 5,
+                     next_exec=10, period=12),
+    ]
+    s.build_plan(tasks)
+
+    print("=== Ближайшее задание ===")
+    print(s.next_task())
+
+    print("\n=== Все задания в плане ===")
+    for t in s.all_tasks():
+        print(" ", t)
+
+    print("\n=== Задания Иванова ===")
+    for t in s.tasks_of("Иванов"):
+        print(" ", t)
+
+    print("\n=== Запуск исполнения ===")
+    s.run_all(max_steps=10)
